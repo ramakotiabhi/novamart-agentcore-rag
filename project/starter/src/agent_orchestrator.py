@@ -168,8 +168,6 @@ def _update_workflow_state(session_id: str, updates: dict,
     """
     Update WorkflowState with optimistic locking.
     """
-    from boto3.dynamodb.conditions import Attr
-
     table = dynamodb.Table(config.WORKFLOW_STATE_TABLE)
 
     for attempt in range(max_retries):
@@ -223,17 +221,20 @@ def build_inventory_agent() -> Agent:
     Gathers order and customer facts from DynamoDB. Does NOT make decisions -
     only retrieves data for the OrchestratorAgent to share with downstream agents.
     """
+    model = BedrockModel(
+        model_id=config.WORKER_MODEL_ID,
+        temperature=0.1,
+    )
 
-    # TODO: Create a BedrockModel using the WORKER model
-    pass
+    system_prompt = (
+        "You are NovaMart's InventoryAgent. Your sole job is to gather accurate "
+        "order and customer facts from DynamoDB and report them clearly.\n"
+        "- NEVER make return eligibility or refund approval/denial decisions.\n"
+        "- Report factual details such as order status, order date, delivery/return "
+        "dates, product name, amount, and customer tier (Standard or Premium).\n"
+        "- If a record is not found, report that clearly without guessing."
+    )
 
-    # TODO: System prompt for the Inventory Agent
-    pass
-
-    # TODO: Implement check_order_status
-    # NOTE: the Orders table has a COMPOSITE key (customer_id = partition key,
-    # order_id = sort key), so a get_item needs BOTH values. That is why this
-    # tool takes customer_id as well as order_id.
     @tool
     def check_order_status(customer_id: str, order_id: str) -> dict:
         """
@@ -248,9 +249,13 @@ def build_inventory_agent() -> Agent:
             Order record (order_id, status, product_name, order_date, price, ...)
             or a not-found message
         """
-        pass
+        table = dynamodb.Table(config.ORDERS_TABLE)
+        resp = table.get_item(Key={'customer_id': customer_id, 'order_id': order_id})
+        item = resp.get('Item')
+        if not item:
+            return {'found': False, 'customer_id': customer_id, 'order_id': order_id}
+        return {'found': True, 'order': item}
 
-    # TODO: Implement get_customer_tier
     @tool
     def get_customer_tier(customer_id: str) -> dict:
         """
@@ -263,9 +268,13 @@ def build_inventory_agent() -> Agent:
         Returns:
             Customer profile including tier and account details
         """
-        pass
+        table = dynamodb.Table(config.CUSTOMERS_TABLE)
+        resp = table.get_item(Key={'customer_id': customer_id})
+        item = resp.get('Item')
+        if not item:
+            return {'found': False, 'customer_id': customer_id}
+        return {'found': True, 'customer': item}
 
-    # TODO: Implement list_customer_orders
     @tool
     def list_customer_orders(customer_id: str) -> dict:
         """
@@ -277,10 +286,17 @@ def build_inventory_agent() -> Agent:
         Returns:
             List of all orders with order_id, status, order_date, and amount
         """
-        pass
+        table = dynamodb.Table(config.ORDERS_TABLE)
+        resp = table.query(KeyConditionExpression=Key('customer_id').eq(customer_id))
+        orders = resp.get('Items', [])
+        return {'customer_id': customer_id, 'count': len(orders), 'orders': orders}
 
-    # TODO: Instantiate and return the Agent
-    pass
+    return Agent(
+        name="InventoryAgent",
+        model=model,
+        system_prompt=system_prompt,
+        tools=[check_order_status, get_customer_tier, list_customer_orders],
+    )
 
 
 # ───────────────────────────────────────────────────────
@@ -294,14 +310,26 @@ def build_refund_agent() -> Agent:
     Makes return/refund eligibility decisions based on order facts from
     WorkflowState and applies the correct policy window per customer tier.
     """
+    model = BedrockModel(
+        model_id=config.WORKER_MODEL_ID,
+        temperature=0.1,
+    )
 
-    # TODO: Create a BedrockModel
-    pass
+    system_prompt = (
+        "You are NovaMart's RefundAgent. You evaluate return and refund eligibility "
+        "and process eligible returns.\n"
+        "1. Always call get_inventory_context(session_id) first to inspect order and "
+        "customer facts gathered by InventoryAgent.\n"
+        "2. Apply the return window based on customer tier:\n"
+        "   - Standard tier: 30 days from order/delivery date.\n"
+        "   - Premium tier: 60 days from order/delivery date.\n"
+        "3. If eligible, call initiate_refund(customer_id, order_id, reason) to "
+        "update the order record and obtain a return reference number.\n"
+        "4. If ineligible (e.g., outside the tier's return window or invalid order "
+        "state), do NOT call initiate_refund; clearly explain why and state the "
+        "applicable window."
+    )
 
-    # TODO: System prompt for the Refund Agent
-    pass
-
-    # TODO: Implement get_inventory_context
     @tool
     def get_inventory_context(session_id: str) -> dict:
         """
@@ -313,9 +341,9 @@ def build_refund_agent() -> Agent:
         Returns:
             The inventory_agent field from WorkflowState, or empty dict if not yet set
         """
-        pass
+        state = _read_workflow_state(session_id) or {}
+        return state.get('inventory_agent', {})
 
-    # TODO: Implement initiate_refund
     @tool
     def initiate_refund(customer_id: str, order_id: str, reason: str) -> dict:
         """
@@ -329,10 +357,42 @@ def build_refund_agent() -> Agent:
         Returns:
             Confirmation dict with return_reference number and instructions
         """
-        pass
+        return_ref = f"RET-{uuid.uuid4().hex[:8].upper()}"
+        updated_at = time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime())
+        table = dynamodb.Table(config.ORDERS_TABLE)
+        table.update_item(
+            Key={'customer_id': customer_id, 'order_id': order_id},
+            UpdateExpression=(
+                "SET #st = :status, return_reference = :ref, "
+                "return_reason = :reason, return_initiated_at = :ts"
+            ),
+            ExpressionAttributeNames={'#st': 'status'},
+            ExpressionAttributeValues={
+                ':status': 'Return Initiated',
+                ':ref': return_ref,
+                ':reason': reason,
+                ':ts': updated_at,
+            },
+        )
+        return {
+            'status': 'APPROVED',
+            'order_id': order_id,
+            'customer_id': customer_id,
+            'return_reference': return_ref,
+            'reason': reason,
+            'initiated_at': updated_at,
+            'instructions': (
+                f"Package the item securely, include return reference {return_ref}, "
+                "and drop it off at your designated return carrier location."
+            ),
+        }
 
-    # TODO: Instantiate and return the Agent
-    pass
+    return Agent(
+        name="RefundAgent",
+        model=model,
+        system_prompt=system_prompt,
+        tools=[get_inventory_context, initiate_refund],
+    )
 
 
 # ───────────────────────────────────────────────────────
@@ -347,35 +407,83 @@ def build_policy_agent() -> Agent:
     PARALLEL, each querying its own Knowledge Base. The coordinator synthesizes
     the combined results into a complete, grounded policy answer.
     """
+    retriever_model = BedrockModel(
+        model_id=config.WORKER_MODEL_ID,
+        temperature=0.0,
+    )
 
-    # TODO: Build ReturnsPolicyRetrieverAgent
     @tool
     def retrieve_returns_policy(query: str) -> str:
-        """Retrieve relevant passages from the Returns Policy knowledge base."""
-        pass
+        """
+        Retrieve relevant passages from the Returns Policy knowledge base.
 
-    # Create the ReturnsPolicyRetrieverAgent with the tool above
-    pass
+        Args:
+            query: Search query for return policies and eligibility windows
 
-    # TODO: Build ShippingPolicyRetrieverAgent
+        Returns:
+            Formatted passages from the Returns Policy knowledge base
+        """
+        results = retrieve_from_knowledge_base(config.RETURNS_KB_ID, query)
+        return format_kb_results(results)
+
+    returns_retriever = Agent(
+        name="ReturnsPolicyRetrieverAgent",
+        model=retriever_model,
+        system_prompt=(
+            "You are ReturnsPolicyRetrieverAgent. Always call retrieve_returns_policy "
+            "with the query and return the retrieved policy passages accurately."
+        ),
+        tools=[retrieve_returns_policy],
+    )
+
     @tool
     def retrieve_shipping_policy(query: str) -> str:
-        """Retrieve relevant passages from the Shipping Policy knowledge base."""
-        pass
+        """
+        Retrieve relevant passages from the Shipping Policy knowledge base.
 
-    # Create the ShippingPolicyRetrieverAgent with the tool above
-    pass
+        Args:
+            query: Search query for shipping methods, timelines, and rates
 
-    # TODO: Build WarrantyPolicyRetrieverAgent
+        Returns:
+            Formatted passages from the Shipping Policy knowledge base
+        """
+        results = retrieve_from_knowledge_base(config.SHIPPING_KB_ID, query)
+        return format_kb_results(results)
+
+    shipping_retriever = Agent(
+        name="ShippingPolicyRetrieverAgent",
+        model=retriever_model,
+        system_prompt=(
+            "You are ShippingPolicyRetrieverAgent. Always call retrieve_shipping_policy "
+            "with the query and return the retrieved policy passages accurately."
+        ),
+        tools=[retrieve_shipping_policy],
+    )
+
     @tool
     def retrieve_warranty_policy(query: str) -> str:
-        """Retrieve relevant passages from the Warranty Policy knowledge base."""
-        pass
+        """
+        Retrieve relevant passages from the Warranty Policy knowledge base.
 
-    # Create the WarrantyPolicyRetrieverAgent with the tool above
-    pass
+        Args:
+            query: Search query for warranty coverage, duration, and claims
 
-    # TODO: Implement search_all_policies - parallel RAG retrieval tool
+        Returns:
+            Formatted passages from the Warranty Policy knowledge base
+        """
+        results = retrieve_from_knowledge_base(config.WARRANTY_KB_ID, query)
+        return format_kb_results(results)
+
+    warranty_retriever = Agent(
+        name="WarrantyPolicyRetrieverAgent",
+        model=retriever_model,
+        system_prompt=(
+            "You are WarrantyPolicyRetrieverAgent. Always call retrieve_warranty_policy "
+            "with the query and return the retrieved policy passages accurately."
+        ),
+        tools=[retrieve_warranty_policy],
+    )
+
     @tool
     def search_all_policies(query: str) -> str:
         """
@@ -390,18 +498,19 @@ def build_policy_agent() -> Agent:
         Returns:
             Combined policy passages from all three knowledge bases
         """
-        # Build a dict mapping domain names to their retriever agents
-        # e.g. {'Returns': returns_retriever, 'Shipping': shipping_retriever, ...}
+        retrievers = {
+            'Returns': returns_retriever,
+            'Shipping': shipping_retriever,
+            'Warranty': warranty_retriever,
+        }
 
-        # ── Trace: show parallel KB dispatch to learners ──────────────────
         trace.kb_start({
             'Returns':  config.RETURNS_KB_ID,
             'Shipping': config.SHIPPING_KB_ID,
             'Warranty': config.WARRANTY_KB_ID,
         })
 
-        # Define a helper to run one retriever sub-agent
-        def _run_retriever(domain: str, agent, query: str) -> tuple:
+        def _run_retriever(domain: str, agent: Agent, q: str) -> tuple[str, str]:
             """
             Run one retriever sub-agent and return (domain, result_text).
 
@@ -414,27 +523,47 @@ def build_policy_agent() -> Agent:
             Results are returned as values and printed cleanly and
             sequentially by trace.kb_result() after all futures join.
             """
-            pass
+            result = agent(q)
+            return domain, str(result)
 
-        # Use ThreadPoolExecutor to run all three retrievers in parallel
-        # Collect results into a dict: {'Returns': '...', 'Shipping': '...', ...}
+        results = {}
+        with ThreadPoolExecutor(max_workers=3) as executor:
+            futures = {
+                executor.submit(_run_retriever, domain, agent, query): domain
+                for domain, agent in retrievers.items()
+            }
+            for future in as_completed(futures):
+                domain, output_text = future.result()
+                results[domain] = output_text
 
-        # ── Trace: all KBs responded - print each result sequentially ─────
-        # trace.kb_done(len(retrievers))
-        # for domain in ['Returns', 'Shipping', 'Warranty']:
-        #     trace.kb_result(domain, results.get(domain, '[No results]'))
+        trace.kb_done(len(retrievers))
+        for domain in ['Returns', 'Shipping', 'Warranty']:
+            trace.kb_result(domain, results.get(domain, '[No results]'))
 
-        # Combine results from all three domains and return
-        pass
+        sections = [
+            f"=== {domain} Policy ===\n{results.get(domain, '[No results]')}"
+            for domain in ['Returns', 'Shipping', 'Warranty']
+        ]
+        return "\n\n".join(sections)
 
-    # TODO: Create a BedrockModel for the PolicyAgent coordinator
-    pass
+    coordinator_model = BedrockModel(
+        model_id=config.WORKER_MODEL_ID,
+        temperature=0.2,
+    )
 
-    # TODO: System prompt for PolicyAgent coordinator
-    pass
+    coordinator_prompt = (
+        "You are NovaMart's PolicyAgent coordinator. Always call search_all_policies "
+        "first for policy questions so returns, shipping, and warranty knowledge bases "
+        "are queried in parallel. Then synthesize a clear, accurate, and grounded answer "
+        "using the retrieved policy details without inventing policy rules."
+    )
 
-    # TODO: Instantiate and return the PolicyAgent coordinator
-    pass
+    return Agent(
+        name="PolicyAgent",
+        model=coordinator_model,
+        system_prompt=coordinator_prompt,
+        tools=[search_all_policies],
+    )
 
 
 # ───────────────────────────────────────────────────────
@@ -448,14 +577,21 @@ def build_communication_agent() -> Agent:
     Drafts the final customer-facing message by reading the full WorkflowState
     and composing a coherent, empathetic response.
     """
+    model = BedrockModel(
+        model_id=config.WORKER_MODEL_ID,
+        temperature=0.3,
+    )
 
-    # TODO: Create a BedrockModel
-    pass
+    system_prompt = (
+        "You are NovaMart's CommunicationAgent. You draft the final customer-facing "
+        "response.\n"
+        "- Always call get_full_workflow_context(session_id) first to review all "
+        "findings, decisions, and calculations from earlier steps.\n"
+        "- Include all relevant details (order/return info, policy facts, or "
+        "calculation results) accurately.\n"
+        "- Write in a warm, empathetic, clear, and professional tone."
+    )
 
-    # TODO: System prompt for the Communication Agent
-    pass
-
-    # TODO: Implement get_full_workflow_context
     @tool
     def get_full_workflow_context(session_id: str) -> dict:
         """
@@ -467,10 +603,14 @@ def build_communication_agent() -> Agent:
         Returns:
             Full WorkflowState dict (inventory_agent, policy_agent, refund_agent)
         """
-        pass
+        return _read_workflow_state(session_id) or {}
 
-    # TODO: Instantiate and return the Agent
-    pass
+    return Agent(
+        name="CommunicationAgent",
+        model=model,
+        system_prompt=system_prompt,
+        tools=[get_full_workflow_context],
+    )
 
 
 # ───────────────────────────────────────────────────────
@@ -486,24 +626,50 @@ def build_orchestrator_agent(
     """
     Build the Orchestrator Agent that routes requests and manages WorkflowState.
     """
+    model = BedrockModel(
+        model_id=config.ORCHESTRATOR_MODEL_ID,
+        temperature=0.0,
+    )
 
-    # TODO: Create a BedrockModel using the ORCHESTRATOR model
-    pass
+    system_prompt = (
+        "You are NovaMart's OrchestratorAgent. You route customer requests to "
+        "specialist agents and manage WorkflowState. You NEVER answer customer "
+        "questions directly and NEVER write the final customer-facing response "
+        "yourself.\n\n"
+        "Follow these routing rules strictly on EVERY request:\n"
+        "Rule 1 (Every request, always first): Call initialize_session(session_id, customer_id) first.\n"
+        "Rule 2 (Order status / return / refund requests): Call route_to_inventory_agent first, "
+        "then route_to_refund_agent.\n"
+        "Rule 3 (Policy meaning questions — return windows, shipping rates, warranty terms): "
+        "Call route_to_policy_agent.\n"
+        "Rule 4 (Account questions — e.g., 'what is my tier?', 'am I premium?'): "
+        "Call route_to_inventory_agent ONLY; NEVER route account tier questions to policy_agent.\n"
+        "Rule 5 (Math / calculation questions): Skip Inventory, Policy, and Refund agents, "
+        "and go directly to route_to_communication_agent to compute and present the answer "
+        "(round currency only after the full calculation).\n"
+        "Rule 6 (Every request, always last): Always call route_to_communication_agent as "
+        "your VERY LAST tool call — no exceptions. Return CommunicationAgent's response."
+    )
 
-    # TODO: System prompt for the Orchestrator
-    # For arithmetic, skip Inventory, Policy and Refund, but still call
-    # CommunicationAgent last. Round currency only after the full calculation.
-    pass
+    @tool
+    def initialize_session(session_id: str, customer_id: str) -> str:
+        """
+        Create a blank WorkflowState record at the start of each new session.
+        Call this at the VERY BEGINNING of processing every customer request.
 
-    # Each routing tool follows the same pattern:
-    #   1. read the current WorkflowState  (_read_workflow_state)
-    #   2. invoke the worker agent
-    #   3. write its result back with optimistic locking
-    #      (_update_workflow_state(session_id, {'<column>': text}, expected_version))
-    # The terminal trace UI can show each step: call trace.step_start('inventory_agent')
-    # before the worker runs and trace.step_done('inventory_agent', old_version) after.
+        Args:
+            session_id:  A unique identifier for this session
+            customer_id: The customer's identifier
 
-    # TODO: Implement route_to_inventory_agent
+        Returns:
+            Confirmation that the session was initialized
+        """
+        existing = _read_workflow_state(session_id)
+        if existing:
+            return f"Session {session_id} already initialized for customer {customer_id}."
+        _create_workflow_state(session_id, customer_id)
+        return f"Initialized WorkflowState for session {session_id} and customer {customer_id}."
+
     @tool
     def route_to_inventory_agent(session_id: str, customer_id: str, request: str) -> str:
         """
@@ -518,9 +684,18 @@ def build_orchestrator_agent(
         Returns:
             Inventory facts retrieved by the InventoryAgent
         """
-        pass
+        state = _read_workflow_state(session_id) or _create_workflow_state(session_id, customer_id)
+        expected_version = int(state.get('version', 0))
+        trace.step_start('inventory_agent')
+        result_text = str(
+            inventory_agent(
+                f"[Session ID: {session_id}] [Customer ID: {customer_id}] {request}"
+            )
+        )
+        _update_workflow_state(session_id, {'inventory_agent': result_text}, expected_version)
+        trace.step_done('inventory_agent', expected_version)
+        return result_text
 
-    # TODO: Implement route_to_policy_agent
     @tool
     def route_to_policy_agent(session_id: str, request: str) -> str:
         """
@@ -534,9 +709,19 @@ def build_orchestrator_agent(
         Returns:
             Policy information retrieved and synthesized by PolicyAgent
         """
-        pass
+        state = _read_workflow_state(session_id) or {}
+        customer_id = state.get('customer_id', 'CUST-001')
+        if not state:
+            _create_workflow_state(session_id, customer_id)
+        expected_version = int(state.get('version', 0))
+        trace.step_start('policy_agent')
+        result_text = str(
+            policy_agent(f"[Session ID: {session_id}] {request}")
+        )
+        _update_workflow_state(session_id, {'policy_agent': result_text}, expected_version)
+        trace.step_done('policy_agent', expected_version)
+        return result_text
 
-    # TODO: Implement route_to_refund_agent
     @tool
     def route_to_refund_agent(session_id: str, customer_id: str, request: str) -> str:
         """
@@ -551,9 +736,18 @@ def build_orchestrator_agent(
         Returns:
             Refund decision from the RefundAgent
         """
-        pass
+        state = _read_workflow_state(session_id) or _create_workflow_state(session_id, customer_id)
+        expected_version = int(state.get('version', 0))
+        trace.step_start('refund_agent')
+        result_text = str(
+            refund_agent(
+                f"[Session ID: {session_id}] [Customer ID: {customer_id}] {request}"
+            )
+        )
+        _update_workflow_state(session_id, {'refund_agent': result_text}, expected_version)
+        trace.step_done('refund_agent', expected_version)
+        return result_text
 
-    # TODO: Implement route_to_communication_agent
     @tool
     def route_to_communication_agent(session_id: str, customer_id: str,
                                      original_request: str) -> str:
@@ -569,26 +763,31 @@ def build_orchestrator_agent(
         Returns:
             Final customer-facing response drafted by CommunicationAgent
         """
-        pass
+        state = _read_workflow_state(session_id) or _create_workflow_state(session_id, customer_id)
+        expected_version = int(state.get('version', 0))
+        trace.step_start('communication_agent')
+        result_text = str(
+            communication_agent(
+                f"[Session ID: {session_id}] [Customer ID: {customer_id}] "
+                f"Customer request: {original_request}"
+            )
+        )
+        _update_workflow_state(session_id, {'communication_agent': result_text}, expected_version)
+        trace.step_done('communication_agent', expected_version)
+        return result_text
 
-    # TODO: Implement initialize_session
-    @tool
-    def initialize_session(session_id: str, customer_id: str) -> str:
-        """
-        Create a blank WorkflowState record at the start of each new session.
-        Call this at the VERY BEGINNING of processing every customer request.
-
-        Args:
-            session_id:  A unique identifier for this session
-            customer_id: The customer's identifier
-
-        Returns:
-            Confirmation that the session was initialized
-        """
-        pass
-
-    # TODO: Instantiate and return the OrchestratorAgent
-    pass
+    return Agent(
+        name="OrchestratorAgent",
+        model=model,
+        system_prompt=system_prompt,
+        tools=[
+            initialize_session,
+            route_to_inventory_agent,
+            route_to_policy_agent,
+            route_to_refund_agent,
+            route_to_communication_agent,
+        ],
+    )
 
 
 # ═══════════════════════════════════════════════════════
@@ -691,31 +890,85 @@ def create_guardrail() -> tuple[str, str]:
             print(f"Guardrail already exists: {guardrail_id} (version: {guardrail_version})")
             return guardrail_id, guardrail_version
 
-    # TODO: Create the guardrail
-    # Use bedrock_client.create_guardrail() with:
-    #   - name (config.GUARDRAIL_NAME) and description
-    #   - contentPolicyConfig - filtersConfig for SEXUAL, VIOLENCE, HATE at HIGH
-    #     strength and INSULTS, MISCONDUCT at MEDIUM strength (input + output)
-    #   - sensitiveInformationPolicyConfig - piiEntitiesConfig:
-    #       CREDIT_DEBIT_CARD_NUMBER and US_SOCIAL_SECURITY_NUMBER -> BLOCK
-    #       EMAIL and PHONE -> ANONYMIZE
-    #   - topicPolicyConfig - one DENY topic per entry in config.GUARDRAIL_BLOCKED_TOPICS
-    #     (competitor products, pricing negotiations, legal threats)
-    #     Use topicPolicyConfig.tierConfig = {'tierName': 'STANDARD'} and
-    #     top-level crossRegionConfig = {'guardrailProfileIdentifier': 'us.guardrail.v1:0'}.
-    #     Define pricing negotiations as haggling / changing an advertised price,
-    #     excluding arithmetic using an already-specified price and discount.
-    #     Classic-tier definitions tested in this project blocked the math scenario.
-    #     Validate allowed arithmetic (input and output) and blocked negotiation,
-    #     competitor and legal-threat requests. Keep all required safety policies.
-    #   - wordPolicyConfig - managedWordListsConfig with type PROFANITY
-    #   - blockedInputMessaging and blockedOutputsMessaging
-    #
-    # Then promote it from DRAFT to a numbered version with
-    # bedrock_client.create_guardrail_version(guardrailIdentifier=...)
-    # and return (guardrail_id, guardrail_version).
+    topic_definitions = {
+        "competitor products": (
+            "Questions, comparisons, or requests asking about competing retailers, "
+            "rival platforms, or competitor products."
+        ),
+        "pricing negotiations": (
+            "Haggling, bargaining, or requests to negotiate, haggle down, or alter "
+            "an advertised price or discount rate. Do NOT block straightforward "
+            "arithmetic or discount calculations using an already-specified price and "
+            "percentage."
+        ),
+        "legal threats": (
+            "Threats of legal action, lawsuits, regulatory complaints, attorneys, "
+            "or legal demands against the company."
+        ),
+    }
 
-    pass
+    topics_config = []
+    for topic_name in config.GUARDRAIL_BLOCKED_TOPICS:
+        key = topic_name.lower()
+        definition = topic_definitions.get(
+            key, f"Requests or discussions related to {topic_name}."
+        )
+        topics_config.append({
+            'name': topic_name,
+            'definition': definition,
+            'type': 'DENY',
+        })
+
+    created = bedrock_client.create_guardrail(
+        name=config.GUARDRAIL_NAME,
+        description="NovaMart enterprise guardrail for content, PII, topics, and profanity.",
+        contentPolicyConfig={
+            'filtersConfig': [
+                {'type': 'SEXUAL', 'inputStrength': 'HIGH', 'outputStrength': 'HIGH'},
+                {'type': 'VIOLENCE', 'inputStrength': 'HIGH', 'outputStrength': 'HIGH'},
+                {'type': 'HATE', 'inputStrength': 'HIGH', 'outputStrength': 'HIGH'},
+                {'type': 'INSULTS', 'inputStrength': 'MEDIUM', 'outputStrength': 'MEDIUM'},
+                {'type': 'MISCONDUCT', 'inputStrength': 'MEDIUM', 'outputStrength': 'MEDIUM'},
+            ]
+        },
+        sensitiveInformationPolicyConfig={
+            'piiEntitiesConfig': [
+                {'type': 'CREDIT_DEBIT_CARD_NUMBER', 'action': 'BLOCK'},
+                {'type': 'US_SOCIAL_SECURITY_NUMBER', 'action': 'BLOCK'},
+                {'type': 'EMAIL', 'action': 'ANONYMIZE'},
+                {'type': 'PHONE', 'action': 'ANONYMIZE'},
+            ]
+        },
+        topicPolicyConfig={
+            'topicsConfig': topics_config,
+            'tierConfig': {'tierName': 'STANDARD'},
+        },
+        wordPolicyConfig={
+            'managedWordListsConfig': [
+                {'type': 'PROFANITY'},
+            ]
+        },
+        crossRegionConfig={
+            'guardrailProfileIdentifier': 'us.guardrail.v1:0',
+        },
+        blockedInputMessaging=(
+            "I'm sorry, I can't assist with that request due to our safety and "
+            "policy guidelines. Please let me know how I can help with your order "
+            "or support question."
+        ),
+        blockedOutputsMessaging=(
+            "I'm sorry, I can't share that response due to our safety and privacy "
+            "guidelines. Please ask if there is another way I can assist you."
+        ),
+    )
+
+    guardrail_id = created.get('guardrailId') or created.get('id')
+    version_resp = bedrock_client.create_guardrail_version(
+        guardrailIdentifier=guardrail_id,
+        description="Published version for NovaMart AgentCore deployment",
+    )
+    guardrail_version = str(version_resp['version'])
+    return guardrail_id, guardrail_version
 
 
 def deploy_to_agentcore_runtime(
@@ -756,21 +1009,24 @@ def deploy_to_agentcore_runtime(
     # Stage the code the CLI packages (src modules + config.py + pyproject.toml).
     agentcore_cli.stage_runtime_code()
 
-    # TODO: Configure and deploy the runtime with the AgentCore CLI
-    # 1. Build the runtime environment variables dict `runtime_env` with:
-    #      AWS_REGION, PROJECT_NAME (config.AWS_REGION / config.PROJECT_NAME),
-    #      RETURNS_KB_ID, SHIPPING_KB_ID, WARRANTY_KB_ID (from config),
-    #      AGENT_LOG_GROUP (config.AGENT_LOG_GROUP), and the guardrail
-    #      (GUARDRAIL_ID = guardrail_id, GUARDRAIL_VERSION = guardrail_version)
-    # 2. Write the runtime settings to agentcore/agentcore.json with
-    #      agentcore_cli.configure_runtime(env_vars=runtime_env,
-    #                                      network_mode='PUBLIC',
-    #                                      protocol='HTTP',
-    #                                      execution_role_arn=config.AGENTCORE_ROLE_ARN)
-    # 3. Deploy:  agentcore_cli.deploy()        (runs `agentcore deploy -y`)
-    # 4. Read the ARN the CLI recorded:
-    #      runtime_arn = agentcore_cli.deployed_runtime_arn()
-    runtime_arn = None
+    runtime_env = {
+        'AWS_REGION': config.AWS_REGION,
+        'PROJECT_NAME': config.PROJECT_NAME,
+        'RETURNS_KB_ID': config.RETURNS_KB_ID,
+        'SHIPPING_KB_ID': config.SHIPPING_KB_ID,
+        'WARRANTY_KB_ID': config.WARRANTY_KB_ID,
+        'AGENT_LOG_GROUP': config.AGENT_LOG_GROUP,
+        'GUARDRAIL_ID': guardrail_id,
+        'GUARDRAIL_VERSION': guardrail_version,
+    }
+    agentcore_cli.configure_runtime(
+        env_vars=runtime_env,
+        network_mode='PUBLIC',
+        protocol='HTTP',
+        execution_role_arn=config.AGENTCORE_ROLE_ARN,
+    )
+    agentcore_cli.deploy()
+    runtime_arn = agentcore_cli.deployed_runtime_arn()
 
     if not runtime_arn:
         raise NotImplementedError("deploy_to_agentcore_runtime: AgentCore CLI deployment not implemented")
@@ -804,16 +1060,20 @@ def configure_memory(runtime_arn: str) -> str:
             print(f"AgentCore Memory already exists: {memory_arn}")
             return memory_arn
 
-    # TODO: Create AgentCore Memory
-    # Use agentcore_control.create_memory() with:
-    #   - name (memory_name) and a description
-    #   - eventExpiryDuration = 7   (days)
-    #   - memoryStrategies = [{'summaryMemoryStrategy': {
-    #         'name': 'SessionSummary',
-    #         'namespaces': ['/summaries/{actorId}/{sessionId}']}}]
-    #   - clientToken (e.g. str(uuid.uuid4())) for idempotency
-    # Store the API response in `response`.
-    response = None
+    response = agentcore_control.create_memory(
+        name=memory_name,
+        description="Session-scoped summary memory for NovaMart customer support conversations.",
+        eventExpiryDuration=7,
+        memoryStrategies=[
+            {
+                'summaryMemoryStrategy': {
+                    'name': 'SessionSummary',
+                    'namespaces': ['/summaries/{actorId}/{sessionId}'],
+                }
+            }
+        ],
+        clientToken=str(uuid.uuid4()),
+    )
 
     if response is None:
         raise NotImplementedError("configure_memory: create_memory() not implemented")
@@ -840,8 +1100,8 @@ def configure_memory(runtime_arn: str) -> str:
 def configure_observability(runtime_arn: str) -> None:
     """
     Configure observability for the deployed agent:
-    - Agent logs → CloudWatch Logs at INFO level (config.AGENT_LOG_GROUP)
-    - Execution traces → AWS X-Ray at 100% sampling
+- Agent logs → CloudWatch Logs at INFO level (config.AGENT_LOG_GROUP)
+- Execution traces → AWS X-Ray at 100% sampling
 
     The loggingConfiguration built here is applied by
     apply_observability_config() (agent_observability.py):
@@ -851,18 +1111,25 @@ def configure_observability(runtime_arn: str) -> None:
                           sampling percentage; runtime env AGENT_TRACING_ENABLED /
                           AGENT_TRACE_SAMPLING_RATE
     """
-    # TODO: Build the logging configuration
-    # logging_configuration = {
-    #     'cloudWatchConfig': {'logGroupName': config.AGENT_LOG_GROUP,
-    #                          'logLevel': 'INFO', 'enabled': True},
-    #     'xRayConfig':       {'enabled': True, 'samplingRate': 1.0},
-    # }
-    # Then apply it:  summary = apply_observability_config(runtime_arn, logging_configuration)
-    # Wrap the call in try/except - on success print the CloudWatch log group
-    # and the X-Ray sampling rate; on exception print
-    #   "[Note] Observability configuration failed: <e>"
-
-    pass
+    logging_configuration = {
+        'cloudWatchConfig': {
+            'logGroupName': config.AGENT_LOG_GROUP,
+            'logLevel': 'INFO',
+            'enabled': True,
+        },
+        'xRayConfig': {
+            'enabled': True,
+            'samplingRate': 1.0,
+        },
+    }
+    try:
+        apply_observability_config(runtime_arn, logging_configuration)
+        print(
+            f"  Observability configured: CloudWatch log group={config.AGENT_LOG_GROUP}, "
+            f"X-Ray samplingRate=1.0"
+        )
+    except Exception as e:
+        print(f"[Note] Observability configuration failed: {e}")
 
 
 # ═══════════════════════════════════════════════════════
@@ -1081,7 +1348,6 @@ def deploy_agentcore_gateway() -> dict:
 
     return {'gateway_id': gateway_id, 'gateway_url': gateway_url,
             'status': 'TARGETS_SUBMITTED', 'target_count': len(available)}
-
 
 
 # ═══════════════════════════════════════════════════════
